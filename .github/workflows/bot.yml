@@ -32,13 +32,14 @@ jobs:
         run: mkdir -p data
 
       - name: Create .env
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          BOT_MODE: ${{ vars.MODE || 'realtime' }}
+          BOT_POLL_INTERVAL: ${{ vars.POLL_INTERVAL || '5m' }}
+          BOT_SEND_AT: ${{ vars.SEND_AT || '09:00' }}
         run: |
-          cat <<'EOF' > .env
-          BOT_TOKEN=${{ secrets.BOT_TOKEN }}
-          MODE=${{ vars.MODE || 'realtime' }}
-          POLL_INTERVAL=${{ vars.POLL_INTERVAL || '5m' }}
-          SEND_AT=${{ vars.SEND_AT || '09:00' }}
-          EOF
+          printf 'TELEGRAM_BOT_TOKEN=%s\nMODE=%s\nPOLL_INTERVAL=%s\nSEND_AT=%s\n' \
+            "$BOT_TOKEN" "$BOT_MODE" "$BOT_POLL_INTERVAL" "$BOT_SEND_AT" > .env
 
       - name: Run bot
         run: go run .
