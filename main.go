@@ -113,6 +113,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("checking bot token: %v", err)
 	}
+	if err := b.tg.DeleteWebhook(ctx); err != nil {
+		log.Printf("removing webhook: %v", err)
+	}
 	if err := b.tg.SetCommands(ctx, commandMenu); err != nil {
 		log.Printf("setting command menu: %v", err)
 	}
@@ -355,6 +358,7 @@ func (b *Bot) helpText() string {
 }
 
 func (b *Bot) pollCommands(ctx context.Context) {
+	log.Print("listening for commands")
 	for ctx.Err() == nil {
 		ups, err := b.tg.Updates(ctx, b.state.Offset())
 		if err != nil {
@@ -367,8 +371,10 @@ func (b *Bot) pollCommands(ctx context.Context) {
 		for _, u := range ups {
 			switch {
 			case u.Message != nil:
+				log.Printf("message from chat %d: %q", u.Message.Chat.ID, u.Message.Text)
 				b.handle(ctx, strconv.FormatInt(u.Message.Chat.ID, 10), u.Message.Text)
 			case u.ChannelPost != nil:
+				log.Printf("channel post from chat %d: %q", u.ChannelPost.Chat.ID, u.ChannelPost.Text)
 				b.handle(ctx, strconv.FormatInt(u.ChannelPost.Chat.ID, 10), u.ChannelPost.Text)
 			}
 			if err := b.state.SetOffset(u.UpdateID + 1); err != nil {
@@ -387,6 +393,8 @@ func (b *Bot) handle(ctx context.Context, chat, text string) {
 	reply := func(msg string) {
 		if err := b.tg.Send(ctx, chat, msg); err != nil {
 			log.Printf("reply to %s: %v", chat, err)
+		} else {
+			log.Printf("replied to %s (%s)", chat, name)
 		}
 	}
 	switch name {

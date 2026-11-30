@@ -156,6 +156,12 @@ func (t *Telegram) SetCommands(ctx context.Context, cmds [][2]string) error {
 	return t.call(ctx, "setMyCommands", map[string]any{"commands": list}, nil)
 }
 
+// DeleteWebhook removes any webhook so getUpdates (long polling) can work.
+// Telegram silently routes updates to a webhook instead of getUpdates otherwise.
+func (t *Telegram) DeleteWebhook(ctx context.Context) error {
+	return t.call(ctx, "deleteWebhook", map[string]any{"drop_pending_updates": false}, nil)
+}
+
 // Me returns the bot's @username, which also verifies the token.
 func (t *Telegram) Me(ctx context.Context) (string, error) {
 	var me struct {

@@ -1,0 +1,51 @@
+name: CVE Bot
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Restart every 5 hours 50 minutes (GitHub kills jobs at 6h)
+    - cron: "50 */6 * * *"
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: data/
+          key: cvebot-state-${{ github.run_id }}
+          restore-keys: |
+            cvebot-state-
+
+      - name: Create data directory
+        run: mkdir -p data
+
+      - name: Create .env
+        run: |
+          cat <<'EOF' > .env
+          BOT_TOKEN=${{ secrets.BOT_TOKEN }}
+          MODE=${{ vars.MODE || 'realtime' }}
+          POLL_INTERVAL=${{ vars.POLL_INTERVAL || '5m' }}
+          SEND_AT=${{ vars.SEND_AT || '09:00' }}
+          EOF
+
+      - name: Run bot
+        run: go run .
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data/
+          key: cvebot-state-${{ github.run_id }}
