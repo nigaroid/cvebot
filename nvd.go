@@ -158,6 +158,24 @@ func (n *NVDClient) fetch(ctx context.Context, u string) (*nvdResponse, error) {
 	return nil, lastErr
 }
 
+// ByID fetches a single CVE by its ID from the NVD.
+func (n *NVDClient) ByID(ctx context.Context, cveID string) ([]CVE, error) {
+	endpoint := n.Endpoint
+	if endpoint == "" {
+		endpoint = nvdEndpoint
+	}
+	u := endpoint + "?cveId=" + cveID
+	page, err := n.fetch(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	var out []CVE
+	for _, v := range page.Vulnerabilities {
+		out = append(out, v.CVE.toCVE())
+	}
+	return out, nil
+}
+
 func (c nvdCVE) toCVE() CVE {
 	out := CVE{ID: c.ID, Severity: "UNSCORED"}
 	out.Published, _ = time.Parse("2006-01-02T15:04:05.000", c.Published)

@@ -95,11 +95,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	httpClient := &http.Client{Timeout: 60 * time.Second}
 	b := &Bot{
 		cfg:   cfg,
 		state: state,
-		nvd:   &NVDClient{APIKey: cfg.NVDKey, HTTP: &http.Client{Timeout: 60 * time.Second}},
+		nvd:   &NVDClient{APIKey: cfg.NVDKey, HTTP: httpClient},
 		tg:    &Telegram{Token: cfg.Token, HTTP: &http.Client{Timeout: 70 * time.Second}},
+		epss:  &EPSSClient{HTTP: httpClient},
+		kev:   &KEVCatalog{HTTP: httpClient},
 	}
 
 	if *dryRun {
@@ -118,6 +121,9 @@ func main() {
 	}
 	if err := b.tg.SetCommands(ctx, commandMenu); err != nil {
 		log.Printf("setting command menu: %v", err)
+	}
+	if err := b.kev.Refresh(ctx); err != nil {
+		log.Printf("kev catalog: %v", err)
 	}
 
 	if *once {
@@ -148,6 +154,8 @@ type Bot struct {
 	state *State
 	nvd   *NVDClient
 	tg    *Telegram
+	epss  *EPSSClient
+	kev   *KEVCatalog
 }
 
 func (b *Bot) dryRun(ctx context.Context) error {
@@ -186,12 +194,41 @@ func (b *Bot) recipients() []string {
 	return rs
 }
 
+// enrichCVE fetches EPSS score and KEV status for a CVE and returns a
+// formatted message string with all the enrichment data included.
+func (b *Bot) enrichCVE(ctx context.Context, c CVE, header string) string {
+	var epssScore *EPSSScore
+	var kevEntry *KEVEntry
+
+	// Fetch EPSS score (best-effort).
+	if b.epss != nil {
+		if score, ok, err := b.epss.Score(ctx, c.ID); err == nil && ok {
+			epssScore = &score
+		}
+	}
+
+	// Check KEV catalog (best-effort, refreshes every 4h).
+	if b.kev != nil {
+		_ = b.kev.Refresh(ctx)
+		if entry, ok := b.kev.IsKEV(c.ID); ok {
+			kevEntry = &entry
+		}
+	}
+
+	return FormatEnrichedCVE(c, header, epssScore, kevEntry)
+}
+
 // broadcast sends msg to every recipient whose severity filter matches c.
 // It returns how many chats received it.
-func (b *Bot) broadcast(ctx context.Context, c CVE, msg string, useFilter bool) int {
+func (b *Bot) broadcast(ctx context.Context, c CVE, header string, useFilter bool) int {
 	sent := 0
+	msg := b.enrichCVE(ctx, c, header)
+	searchText := c.ID + " " + c.Description
 	for _, chat := range b.recipients() {
 		if useFilter && !matches(c, b.state.ChatMinScore(chat, b.cfg.MinScore)) {
+			continue
+		}
+		if useFilter && !b.state.MatchesWatchlist(chat, searchText) {
 			continue
 		}
 		err := b.tg.Send(ctx, chat, msg)
@@ -257,7 +294,7 @@ func (b *Bot) pollNew(ctx context.Context) error {
 		if c.Description == "" || b.state.WasSent(c.ID) {
 			continue
 		}
-		b.broadcast(ctx, c, FormatCVE(c, "🆕 New CVE"), true)
+		b.broadcast(ctx, c, "🆕 New CVE", true)
 		if err := b.state.MarkSent(c.ID); err != nil {
 			log.Printf("save state: %v", err)
 		}
@@ -288,7 +325,7 @@ func (b *Bot) sendDaily(ctx context.Context) error {
 		log.Print("no new CVE to send today")
 		return b.state.SetLastDaily(day)
 	}
-	n := b.broadcast(ctx, c, FormatCVE(c, "CVE of the day"), false)
+	n := b.broadcast(ctx, c, "CVE of the day", false)
 	log.Printf("sent %s to %d chats", c.ID, n)
 	if n == 0 {
 		return fmt.Errorf("could not deliver %s to any chat", c.ID)
@@ -338,6 +375,8 @@ var commandMenu = [][2]string{
 	{"stop", "Unsubscribe this chat"},
 	{"severity", "Only get CVEs at or above: critical, high, medium, low, all"},
 	{"cve", "Show the top CVE of the last 24 hours"},
+	{"search", "Look up a CVE by ID: /search CVE-2024-1234"},
+	{"watchlist", "Track vendors/products: /watchlist add apache"},
 	{"status", "Show this chat's settings"},
 	{"help", "How to use this bot"},
 }
@@ -349,12 +388,20 @@ func (b *Bot) helpText() string {
 	}
 	return what + `
 
+<b>Commands:</b>
 /start – subscribe this chat
 /stop – unsubscribe
-/severity high – only CVEs rated high or critical (critical, high, medium, low, all)
-/cve – show the top CVE of the last 24 hours now
+/severity high – only CVEs rated high or critical
+/cve – show the top CVE of the last 24 hours
+/search CVE-2024-1234 – look up any CVE with EPSS + KEV data
+/watchlist – manage vendor/product keyword alerts
 /status – this chat's settings
-/help – this message`
+/help – this message
+
+<b>What makes this bot different:</b>
+🎯 <b>EPSS scores</b> — real exploit probability (not just CVSS)
+🚨 <b>CISA KEV flags</b> — marks actively exploited CVEs
+📋 <b>Watchlists</b> — only get CVEs for your stack`
 }
 
 func (b *Bot) pollCommands(ctx context.Context) {
@@ -446,8 +493,14 @@ func (b *Bot) handle(ctx context.Context, chat, text string) {
 		if b.cfg.Mode == "daily" {
 			mode = "one CVE per day at " + b.cfg.SendAt + " " + b.cfg.Location.String()
 		}
-		reply(fmt.Sprintf("This chat: %s\nFilter: %s\nMode: %s",
-			sub, severityLabel(b.state.ChatMinScore(chat, b.cfg.MinScore)), mode))
+		ws := b.state.Watchlist(chat)
+		watchInfo := "all CVEs (no filter)"
+		if len(ws) > 0 {
+			watchInfo = strings.Join(ws, ", ")
+		}
+		reply(fmt.Sprintf("This chat: %s\nFilter: %s\nWatchlist: %s\nMode: %s\nKEV catalog: %d entries",
+			sub, severityLabel(b.state.ChatMinScore(chat, b.cfg.MinScore)),
+			watchInfo, mode, b.kev.Count()))
 	case "/cve", "/latest":
 		now := time.Now().UTC()
 		cves, err := b.nvd.Recent(ctx, now.Add(-24*time.Hour), now)
@@ -461,7 +514,107 @@ func (b *Bot) handle(ctx context.Context, chat, text string) {
 			reply("No CVEs were published in the last 24 hours.")
 			return
 		}
-		reply(FormatCVE(c, "Top CVE of the last 24 hours"))
+		reply(b.enrichCVE(ctx, c, "Top CVE of the last 24 hours"))
+	case "/search", "/lookup":
+		if len(args) < 2 {
+			reply("Usage: /search CVE-2024-1234")
+			return
+		}
+		cveID := strings.ToUpper(args[1])
+		if !strings.HasPrefix(cveID, "CVE-") {
+			cveID = "CVE-" + cveID
+		}
+		now := time.Now().UTC()
+		// Search within a wide window — the NVD keeps records for years.
+		cves, err := b.nvd.Recent(ctx, now.Add(-365*24*time.Hour), now)
+		if err != nil {
+			log.Printf("/search: NVD query: %v", err)
+		}
+		var found *CVE
+		for i := range cves {
+			if cves[i].ID == cveID {
+				found = &cves[i]
+				break
+			}
+		}
+		if found == nil {
+			// Try the NVD direct lookup for older CVEs.
+			cves2, err := b.nvd.ByID(ctx, cveID)
+			if err != nil {
+				log.Printf("/search: NVD byID: %v", err)
+				reply(fmt.Sprintf("Could not find %s. Check the ID and try again.", cveID))
+				return
+			}
+			if len(cves2) > 0 {
+				found = &cves2[0]
+			}
+		}
+		if found == nil {
+			reply(fmt.Sprintf("No results for %s.", cveID))
+			return
+		}
+		reply(b.enrichCVE(ctx, *found, "🔍 CVE Lookup"))
+	case "/watchlist", "/watch":
+		if len(args) < 2 {
+			ws := b.state.Watchlist(chat)
+			if len(ws) == 0 {
+				reply("Your watchlist is empty. You receive all CVEs.\n\nUsage:\n/watchlist add apache\n/watchlist add linux kernel\n/watchlist remove apache\n/watchlist clear")
+			} else {
+				reply("Your watchlist (you only receive CVEs matching these):\n• " + strings.Join(ws, "\n• ") +
+					"\n\n/watchlist add &lt;keyword&gt;\n/watchlist remove &lt;keyword&gt;\n/watchlist clear")
+			}
+			return
+		}
+		sub := strings.ToLower(args[1])
+		keyword := strings.TrimSpace(strings.Join(args[2:], " "))
+		switch sub {
+		case "add":
+			if keyword == "" {
+				reply("Usage: /watchlist add apache")
+				return
+			}
+			added, err := b.state.AddWatch(chat, keyword)
+			if err != nil {
+				reply(fmt.Sprintf("Error: %v", err))
+			} else if added {
+				reply(fmt.Sprintf("✅ Added \"%s\" to your watchlist. You'll only get CVEs matching your keywords.", keyword))
+			} else {
+				reply(fmt.Sprintf("\"%s\" is already on your watchlist.", keyword))
+			}
+		case "remove", "rm", "del", "delete":
+			if keyword == "" {
+				reply("Usage: /watchlist remove apache")
+				return
+			}
+			removed, _ := b.state.RemoveWatch(chat, keyword)
+			if removed {
+				ws := b.state.Watchlist(chat)
+				if len(ws) == 0 {
+					reply(fmt.Sprintf("Removed \"%s\". Watchlist is now empty — you'll get all CVEs.", keyword))
+				} else {
+					reply(fmt.Sprintf("Removed \"%s\". Remaining: %s", keyword, strings.Join(ws, ", ")))
+				}
+			} else {
+				reply(fmt.Sprintf("\"%s\" is not on your watchlist.", keyword))
+			}
+		case "clear":
+			ws := b.state.Watchlist(chat)
+			for _, w := range ws {
+				b.state.RemoveWatch(chat, w)
+			}
+			reply("Watchlist cleared. You'll receive all CVEs again.")
+		default:
+			// Treat the whole thing as an "add" for convenience.
+			kw := strings.TrimSpace(strings.Join(args[1:], " "))
+			added, err := b.state.AddWatch(chat, kw)
+			if err != nil {
+				reply(fmt.Sprintf("Error: %v", err))
+			} else if added {
+				reply(fmt.Sprintf("✅ Added \"%s\" to your watchlist.", kw))
+			} else {
+				reply(fmt.Sprintf("\"%s\" is already on your watchlist.", kw))
+			}
+		}
 	case "/help":
 		reply(b.helpText())
 	}

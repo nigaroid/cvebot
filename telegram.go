@@ -178,22 +178,88 @@ var severityIcon = map[string]string{
 	"LOW":      "🟡",
 }
 
-// FormatCVE renders a CVE as a Telegram HTML message.
+// FormatCVE renders a CVE as a Telegram HTML message (basic, no enrichment).
 func FormatCVE(c CVE, header string) string {
+	return FormatEnrichedCVE(c, header, nil, nil)
+}
+
+// epssBar renders a visual probability bar for EPSS scores.
+func epssBar(score float64) string {
+	filled := int(score * 10)
+	if filled > 10 {
+		filled = 10
+	}
+	bar := strings.Repeat("▓", filled) + strings.Repeat("░", 10-filled)
+	return bar
+}
+
+// epssRiskLabel returns a human-readable risk label for an EPSS percentile.
+func epssRiskLabel(percentile float64) string {
+	switch {
+	case percentile >= 0.95:
+		return "🔥 CRITICAL RISK"
+	case percentile >= 0.90:
+		return "⚠️ HIGH RISK"
+	case percentile >= 0.70:
+		return "📊 ELEVATED"
+	case percentile >= 0.50:
+		return "📉 MODERATE"
+	default:
+		return "📋 LOW"
+	}
+}
+
+// FormatEnrichedCVE renders a CVE as a Telegram HTML message with optional
+// EPSS score and CISA KEV enrichment data.
+func FormatEnrichedCVE(c CVE, header string, epss *EPSSScore, kev *KEVEntry) string {
 	var b strings.Builder
 	if header != "" {
-		fmt.Fprintf(&b, "<b>%s</b>\n\n", html.EscapeString(header))
+		fmt.Fprintf(&b, "<b>%s</b>", html.EscapeString(header))
+		if kev != nil {
+			b.WriteString("  🚨 <b>ACTIVELY EXPLOITED</b>")
+		}
+		b.WriteString("\n\n")
 	}
 	icon := severityIcon[strings.ToUpper(c.Severity)]
 	if icon == "" {
 		icon = "⚪"
 	}
 	fmt.Fprintf(&b, "%s <b><a href=\"%s\">%s</a></b>\n", icon, c.URL(), html.EscapeString(c.ID))
+
+	// CVSS severity line.
 	if c.Score > 0 {
-		fmt.Fprintf(&b, "<b>Severity:</b> %s (%.1f)\n", html.EscapeString(c.Severity), c.Score)
+		fmt.Fprintf(&b, "<b>CVSS:</b> %s (%.1f)\n", html.EscapeString(c.Severity), c.Score)
 	} else {
-		b.WriteString("<b>Severity:</b> not scored yet\n")
+		b.WriteString("<b>CVSS:</b> not scored yet\n")
 	}
+
+	// EPSS enrichment — the differentiator.
+	if epss != nil && epss.EPSS > 0 {
+		pct := epss.EPSS * 100
+		label := epssRiskLabel(epss.Percentile)
+		bar := epssBar(epss.EPSS)
+		fmt.Fprintf(&b, "<b>EPSS:</b> %.2f%% %s %s (top %.0f%%)\n",
+			pct, bar, label, (1-epss.Percentile)*100)
+	}
+
+	// CISA KEV enrichment.
+	if kev != nil {
+		fmt.Fprintf(&b, "\n🚨 <b>CISA KEV — Known Exploited</b>\n")
+		if kev.DueDate != "" {
+			fmt.Fprintf(&b, "<b>Remediation due:</b> %s\n", html.EscapeString(kev.DueDate))
+		}
+		if kev.KnownRansomware == "Known" {
+			b.WriteString("💀 <b>Used in ransomware campaigns</b>\n")
+		}
+		if kev.RequiredAction != "" {
+			desc := kev.RequiredAction
+			if r := []rune(desc); len(r) > 200 {
+				desc = string(r[:200]) + "…"
+			}
+			fmt.Fprintf(&b, "<b>Action:</b> %s\n", html.EscapeString(desc))
+		}
+	}
+
 	if c.Vector != "" {
 		fmt.Fprintf(&b, "<b>Vector:</b> <code>%s</code>\n", html.EscapeString(c.Vector))
 	}
