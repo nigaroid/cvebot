@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -44,9 +45,10 @@ type pocCacheEntry struct {
 
 const pocCacheTTL = 1 * time.Hour
 
-// Search returns GitHub repositories whose name or description contains the
-// given CVE ID. Results are sorted by stars (most popular first) and capped
-// at 5 to keep Telegram messages readable.
+// Search returns GitHub repositories that are actual proof-of-concept exploits
+// for the given CVE ID. It searches for repos with the CVE ID in their name
+// (the convention for PoC repos), then filters to only repos that genuinely
+// reference this specific CVE. Results are sorted by stars and capped at 5.
 func (p *PoCClient) Search(ctx context.Context, cveID string) ([]PoCResult, error) {
 	p.mu.Lock()
 	if p.cache == nil {
@@ -63,12 +65,56 @@ func (p *PoCClient) Search(ctx context.Context, cveID string) ([]PoCResult, erro
 		endpoint = githubSearchAPI
 	}
 
-	// Search for repos whose name contains the CVE ID (most PoC repos include
-	// it) and also try the full query to catch repos that only mention it in
-	// the description.
-	u := fmt.Sprintf("%s?q=%s+in:name,description,readme&sort=stars&order=desc&per_page=5",
+	// Search strictly for the CVE ID in the repo name — real PoC repos are
+	// almost always named after the CVE (e.g. "CVE-2024-1234-PoC",
+	// "CVE-2024-1234"). Searching name+description catches repos like
+	// "exploit-CVE-2024-1234" that mention it in both places.
+	u := fmt.Sprintf("%s?q=%s+in:name&sort=stars&order=desc&per_page=15",
 		endpoint, url.QueryEscape(cveID))
 
+	results, err := p.fetch(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+
+	// Post-filter: only keep repos whose name or description actually contains
+	// the exact CVE ID. This eliminates generic security repos that happen to
+	// mention many CVEs but aren't specific to this one.
+	cveUpper := strings.ToUpper(cveID)
+	cveLower := strings.ToLower(cveID)
+	var filtered []PoCResult
+	for _, r := range results {
+		nameLower := strings.ToLower(r.Name)
+		descLower := strings.ToLower(r.Description)
+		if strings.Contains(nameLower, cveLower) || strings.Contains(descLower, cveLower) {
+			// Extra check: the repo name or owner/name should reference this
+			// specific CVE, not be a giant collection of all CVEs.
+			nameUpper := strings.ToUpper(r.Name)
+			if strings.Contains(nameUpper, cveUpper) {
+				filtered = append(filtered, r)
+			}
+		}
+	}
+
+	// Sort by stars descending.
+	sort.Slice(filtered, func(i, j int) bool {
+		return filtered[i].Stars > filtered[j].Stars
+	})
+
+	// Cap at 5.
+	if len(filtered) > 5 {
+		filtered = filtered[:5]
+	}
+
+	p.mu.Lock()
+	p.cache[cveID] = pocCacheEntry{results: filtered, fetched: time.Now()}
+	p.mu.Unlock()
+
+	return filtered, nil
+}
+
+// fetch performs a single GitHub search API request and returns the items.
+func (p *PoCClient) fetch(ctx context.Context, u string) ([]PoCResult, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -83,7 +129,6 @@ func (p *PoCClient) Search(ctx context.Context, cveID string) ([]PoCResult, erro
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		// Rate limited — return empty rather than failing.
 		return nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -96,20 +141,5 @@ func (p *PoCClient) Search(ctx context.Context, cveID string) ([]PoCResult, erro
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, fmt.Errorf("github search: decode: %w", err)
 	}
-
-	// Sort by stars descending (GitHub does this too, but be explicit).
-	sort.Slice(result.Items, func(i, j int) bool {
-		return result.Items[i].Stars > result.Items[j].Stars
-	})
-
-	// Cap at 5 results.
-	if len(result.Items) > 5 {
-		result.Items = result.Items[:5]
-	}
-
-	p.mu.Lock()
-	p.cache[cveID] = pocCacheEntry{results: result.Items, fetched: time.Now()}
-	p.mu.Unlock()
-
 	return result.Items, nil
 }
