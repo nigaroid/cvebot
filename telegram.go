@@ -4,17 +4,28 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
-// Telegram is a minimal Bot API client (sendMessage + getUpdates).
+// ErrChatGone means Telegram will never deliver to this chat again
+// (bot blocked, kicked from the group, chat deleted).
+var ErrChatGone = errors.New("chat is no longer reachable")
+
+// Telegram is a minimal Bot API client with built-in rate limiting.
 type Telegram struct {
 	Token string
 	HTTP  *http.Client
+	API   string // defaults to https://api.telegram.org; overridden in tests
+
+	mu       sync.Mutex
+	lastSend time.Time            // global: Telegram allows ~30 msg/s overall
+	lastChat map[string]time.Time // per chat: 1 msg/s private, 20 msg/min groups
 }
 
 type tgUpdate struct {
@@ -25,12 +36,22 @@ type tgUpdate struct {
 			ID int64 `json:"id"`
 		} `json:"chat"`
 	} `json:"message"`
+	ChannelPost *struct {
+		Text string `json:"text"`
+		Chat struct {
+			ID int64 `json:"id"`
+		} `json:"chat"`
+	} `json:"channel_post"`
 }
 
 type tgResponse struct {
 	OK          bool            `json:"ok"`
+	ErrorCode   int             `json:"error_code"`
 	Description string          `json:"description"`
 	Result      json.RawMessage `json:"result"`
+	Parameters  struct {
+		RetryAfter int `json:"retry_after"`
+	} `json:"parameters"`
 }
 
 func (t *Telegram) call(ctx context.Context, method string, payload any, out any) error {
@@ -38,32 +59,76 @@ func (t *Telegram) call(ctx context.Context, method string, payload any, out any
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		"https://api.telegram.org/bot"+t.Token+"/"+method, bytes.NewReader(body))
-	if err != nil {
-		return err
+	api := t.API
+	if api == "" {
+		api = "https://api.telegram.org"
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := t.HTTP.Do(req)
-	if err != nil {
-		// Strip the URL (which contains the token) from transport errors.
-		return fmt.Errorf("telegram %s: request failed", method)
-	}
-	defer resp.Body.Close()
-	var r tgResponse
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
-		return fmt.Errorf("telegram %s: decode: %w", method, err)
-	}
-	if !r.OK {
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			api+"/bot"+t.Token+"/"+method, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := t.HTTP.Do(req)
+		if err != nil {
+			// Never wrap the transport error: its message contains the URL, i.e. the token.
+			return fmt.Errorf("telegram %s: request failed", method)
+		}
+		var r tgResponse
+		err = json.NewDecoder(resp.Body).Decode(&r)
+		resp.Body.Close()
+		if err != nil {
+			return fmt.Errorf("telegram %s: decode: %w", method, err)
+		}
+		if r.OK {
+			if out != nil {
+				return json.Unmarshal(r.Result, out)
+			}
+			return nil
+		}
+		switch {
+		case r.ErrorCode == http.StatusTooManyRequests && attempt < 3:
+			wait := time.Duration(r.Parameters.RetryAfter+1) * time.Second
+			backoff(ctx, wait)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			continue
+		case r.ErrorCode == http.StatusForbidden,
+			r.ErrorCode == http.StatusBadRequest && strings.Contains(r.Description, "chat not found"):
+			return fmt.Errorf("telegram %s: %s: %w", method, r.Description, ErrChatGone)
+		}
 		return fmt.Errorf("telegram %s: %s", method, r.Description)
 	}
-	if out != nil {
-		return json.Unmarshal(r.Result, out)
+}
+
+// throttle blocks until sending to chatID respects Telegram's limits.
+func (t *Telegram) throttle(ctx context.Context, chatID string) {
+	gap := time.Second
+	if strings.HasPrefix(chatID, "-") || strings.HasPrefix(chatID, "@") {
+		gap = 3 * time.Second // groups and channels: 20 messages per minute
 	}
-	return nil
+	t.mu.Lock()
+	if t.lastChat == nil {
+		t.lastChat = map[string]time.Time{}
+	}
+	now := time.Now()
+	next := t.lastChat[chatID].Add(gap)
+	if g := t.lastSend.Add(40 * time.Millisecond); g.After(next) {
+		next = g
+	}
+	if next.Before(now) {
+		next = now
+	}
+	t.lastChat[chatID] = next
+	t.lastSend = next
+	t.mu.Unlock()
+	backoff(ctx, time.Until(next))
 }
 
 func (t *Telegram) Send(ctx context.Context, chatID string, text string) error {
+	t.throttle(ctx, chatID)
 	return t.call(ctx, "sendMessage", map[string]any{
 		"chat_id":                  chatID,
 		"text":                     text,
@@ -77,9 +142,27 @@ func (t *Telegram) Updates(ctx context.Context, offset int64) ([]tgUpdate, error
 	err := t.call(ctx, "getUpdates", map[string]any{
 		"offset":          offset,
 		"timeout":         50,
-		"allowed_updates": []string{"message"},
+		"allowed_updates": []string{"message", "channel_post"},
 	}, &ups)
 	return ups, err
+}
+
+// SetCommands fills the "/" menu that Telegram shows next to the message box.
+func (t *Telegram) SetCommands(ctx context.Context, cmds [][2]string) error {
+	list := make([]map[string]string, 0, len(cmds))
+	for _, c := range cmds {
+		list = append(list, map[string]string{"command": c[0], "description": c[1]})
+	}
+	return t.call(ctx, "setMyCommands", map[string]any{"commands": list}, nil)
+}
+
+// Me returns the bot's @username, which also verifies the token.
+func (t *Telegram) Me(ctx context.Context) (string, error) {
+	var me struct {
+		Username string `json:"username"`
+	}
+	err := t.call(ctx, "getMe", map[string]any{}, &me)
+	return me.Username, err
 }
 
 var severityIcon = map[string]string{
@@ -133,6 +216,9 @@ func FormatCVE(c CVE, header string) string {
 
 // backoff sleeps for d unless ctx is cancelled first.
 func backoff(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
 	select {
 	case <-ctx.Done():
 	case <-time.After(d):

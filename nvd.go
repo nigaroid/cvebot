@@ -30,8 +30,9 @@ func (c CVE) URL() string { return "https://nvd.nist.gov/vuln/detail/" + c.ID }
 
 // NVDClient talks to the NVD CVE API 2.0.
 type NVDClient struct {
-	APIKey string
-	HTTP   *http.Client
+	APIKey   string
+	HTTP     *http.Client
+	Endpoint string // defaults to the public NVD API; overridden in tests
 }
 
 type nvdResponse struct {
@@ -86,7 +87,11 @@ func (n *NVDClient) Recent(ctx context.Context, since, until time.Time) ([]CVE, 
 		q.Set("resultsPerPage", "2000")
 		q.Set("startIndex", strconv.Itoa(start))
 
-		page, err := n.fetch(ctx, nvdEndpoint+"?"+strings.Replace(q.Encode(), "noRejected=", "noRejected", 1))
+		endpoint := n.Endpoint
+		if endpoint == "" {
+			endpoint = nvdEndpoint
+		}
+		page, err := n.fetch(ctx, endpoint+"?"+strings.Replace(q.Encode(), "noRejected=", "noRejected", 1))
 		if err != nil {
 			return nil, err
 		}

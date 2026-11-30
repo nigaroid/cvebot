@@ -1,18 +1,23 @@
-// Command cvebot is a Telegram bot that posts one new CVE every day.
+// Command cvebot is a Telegram bot that posts CVEs from the NVD.
 //
-// Each day at SEND_AT it pulls the CVEs published in the last LOOKBACK window
-// from the NVD API, picks the highest-scored one it has not sent before, and
-// posts it to every subscribed chat (plus TELEGRAM_CHAT_ID if set).
+// MODE=realtime (default): polls the NVD every POLL_INTERVAL and posts every
+// newly published CVE to each subscribed chat, filtered by that chat's
+// /severity setting.
+//
+// MODE=daily: once a day at SEND_AT, posts the highest-scored CVE published
+// in the last LOOKBACK window that has not been sent before.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,13 +26,16 @@ import (
 )
 
 type Config struct {
-	Token     string
-	ChatID    string // optional fixed channel/group that always receives the daily CVE
-	NVDKey    string
-	SendAt    string // HH:MM
-	Location  *time.Location
-	Lookback  time.Duration
-	StateFile string
+	Token        string
+	ChatID       string // optional fixed channel/group that always receives CVEs
+	NVDKey       string
+	Mode         string // realtime | daily
+	PollInterval time.Duration
+	MinScore     float64 // default severity filter for chats that never ran /severity
+	SendAt       string  // HH:MM, daily mode
+	Location     *time.Location
+	Lookback     time.Duration
+	StateFile    string
 }
 
 func loadConfig() (Config, error) {
@@ -36,29 +44,40 @@ func loadConfig() (Config, error) {
 		Token:     os.Getenv("TELEGRAM_BOT_TOKEN"),
 		ChatID:    os.Getenv("TELEGRAM_CHAT_ID"),
 		NVDKey:    os.Getenv("NVD_API_KEY"),
+		Mode:      strings.ToLower(envOr("MODE", "realtime")),
 		SendAt:    envOr("SEND_AT", "09:00"),
 		StateFile: envOr("STATE_FILE", "data/state.json"),
 	}
-	loc, err := time.LoadLocation(envOr("TIMEZONE", "UTC"))
-	if err != nil {
+	if c.Mode != "realtime" && c.Mode != "daily" {
+		return c, fmt.Errorf("MODE must be realtime or daily, got %q", c.Mode)
+	}
+	var err error
+	if c.MinScore, err = parseSeverity(envOr("MIN_SEVERITY", "all")); err != nil {
+		return c, fmt.Errorf("MIN_SEVERITY: %w", err)
+	}
+	if c.PollInterval, err = time.ParseDuration(envOr("POLL_INTERVAL", "5m")); err != nil {
+		return c, fmt.Errorf("POLL_INTERVAL: %w", err)
+	}
+	if c.PollInterval < time.Minute {
+		c.PollInterval = time.Minute // be polite to the NVD
+	}
+	if c.Location, err = time.LoadLocation(envOr("TIMEZONE", "UTC")); err != nil {
 		return c, fmt.Errorf("TIMEZONE: %w", err)
 	}
-	c.Location = loc
 	at, err := time.Parse("15:04", c.SendAt)
 	if err != nil {
 		return c, fmt.Errorf("SEND_AT must be HH:MM: %w", err)
 	}
 	c.SendAt = at.Format("15:04") // normalise "9:00" -> "09:00"
-	c.Lookback, err = time.ParseDuration(envOr("LOOKBACK", "24h"))
-	if err != nil {
+	if c.Lookback, err = time.ParseDuration(envOr("LOOKBACK", "24h")); err != nil {
 		return c, fmt.Errorf("LOOKBACK: %w", err)
 	}
 	return c, nil
 }
 
 func main() {
-	once := flag.Bool("once", false, "send today's CVE once and exit (for cron / GitHub Actions)")
-	dryRun := flag.Bool("dry-run", false, "print the CVE that would be sent instead of posting it")
+	once := flag.Bool("once", false, "run one cycle (one poll, or today's daily CVE) and exit; for cron / CI")
+	dryRun := flag.Bool("dry-run", false, "print what would be sent instead of posting it")
 	flag.Parse()
 
 	cfg, err := loadConfig()
@@ -84,27 +103,40 @@ func main() {
 	}
 
 	if *dryRun {
-		c, ok, err := b.nextCVE(ctx)
-		if err != nil {
-			log.Fatal(err)
-		}
-		if !ok {
-			fmt.Println("no new CVEs found in the lookback window")
-			return
-		}
-		fmt.Println(FormatCVE(c, "CVE of the day"))
-		return
-	}
-	if *once {
-		if err := b.sendDaily(ctx); err != nil {
+		if err := b.dryRun(ctx); err != nil {
 			log.Fatal(err)
 		}
 		return
 	}
 
-	log.Printf("cvebot running: daily CVE at %s %s", cfg.SendAt, cfg.Location)
+	name, err := b.tg.Me(ctx)
+	if err != nil {
+		log.Fatalf("checking bot token: %v", err)
+	}
+	if err := b.tg.SetCommands(ctx, commandMenu); err != nil {
+		log.Printf("setting command menu: %v", err)
+	}
+
+	if *once {
+		if cfg.Mode == "daily" {
+			err = b.sendDaily(ctx)
+		} else {
+			err = b.pollNew(ctx)
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
 	go b.pollCommands(ctx)
-	b.scheduleLoop(ctx)
+	if cfg.Mode == "daily" {
+		log.Printf("@%s running: daily CVE at %s %s", name, cfg.SendAt, cfg.Location)
+		b.dailyLoop(ctx)
+	} else {
+		log.Printf("@%s running: posting new CVEs every %s", name, cfg.PollInterval)
+		b.realtimeLoop(ctx)
+	}
 	log.Print("shutting down")
 }
 
@@ -115,62 +147,153 @@ type Bot struct {
 	tg    *Telegram
 }
 
-func (b *Bot) nextCVE(ctx context.Context) (CVE, bool, error) {
+func (b *Bot) dryRun(ctx context.Context) error {
 	now := time.Now().UTC()
-	cves, err := b.nvd.Recent(ctx, now.Add(-b.cfg.Lookback), now)
-	if err != nil {
-		return CVE{}, false, err
+	if b.cfg.Mode == "daily" {
+		cves, err := b.nvd.Recent(ctx, now.Add(-b.cfg.Lookback), now)
+		if err != nil {
+			return err
+		}
+		c, ok := pickCVE(cves, b.state.WasSent)
+		if !ok {
+			fmt.Println("no new CVEs found in the lookback window")
+			return nil
+		}
+		fmt.Println(FormatCVE(c, "CVE of the day"))
+		return nil
 	}
-	c, ok := pickCVE(cves, b.state.WasSent)
-	return c, ok, nil
+	cves, err := b.nvd.Recent(ctx, now.Add(-2*time.Hour), now)
+	if err != nil {
+		return err
+	}
+	sortByPublished(cves)
+	fmt.Printf("%d CVEs published in the last 2 hours. The newest would be sent as:\n\n", len(cves))
+	if len(cves) > 0 {
+		fmt.Println(FormatCVE(cves[len(cves)-1], "🆕 New CVE"))
+	}
+	return nil
 }
 
+// recipients returns every chat that should get broadcasts.
 func (b *Bot) recipients() []string {
 	rs := b.state.SubscriberList()
-	if b.cfg.ChatID != "" {
-		dup := false
-		for _, r := range rs {
-			if r == b.cfg.ChatID {
-				dup = true
-			}
-		}
-		if !dup {
-			rs = append(rs, b.cfg.ChatID)
-		}
+	if b.cfg.ChatID != "" && !b.state.IsSubscribed(b.cfg.ChatID) {
+		rs = append(rs, b.cfg.ChatID)
 	}
 	return rs
 }
 
+// broadcast sends msg to every recipient whose severity filter matches c.
+// It returns how many chats received it.
+func (b *Bot) broadcast(ctx context.Context, c CVE, msg string, useFilter bool) int {
+	sent := 0
+	for _, chat := range b.recipients() {
+		if useFilter && !matches(c, b.state.ChatMinScore(chat, b.cfg.MinScore)) {
+			continue
+		}
+		err := b.tg.Send(ctx, chat, msg)
+		switch {
+		case err == nil:
+			sent++
+		case errors.Is(err, ErrChatGone) && chat != b.cfg.ChatID:
+			log.Printf("dropping subscriber %s: %v", chat, err)
+			b.state.Unsubscribe(chat)
+		default:
+			log.Printf("send %s to %s: %v", c.ID, chat, err)
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return sent
+}
+
+// ---- real-time mode --------------------------------------------------------
+
+// The NVD's "published" timestamp can be a little earlier than the moment a
+// record becomes visible in the API, so every poll re-reads this much of the
+// previous window. Already-sent IDs are skipped, so nothing is posted twice.
+const pollOverlap = 30 * time.Minute
+
+func (b *Bot) realtimeLoop(ctx context.Context) {
+	for {
+		if err := b.pollNew(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("poll: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(b.cfg.PollInterval):
+		}
+	}
+}
+
+// pollNew posts every CVE published since the previous poll.
+func (b *Bot) pollNew(ctx context.Context) error {
+	now := time.Now().UTC()
+	last := b.state.LastPollTime()
+	if last.IsZero() {
+		// First start: begin from now instead of flooding chats with the backlog.
+		log.Print("first run: watching for CVEs published from now on")
+		return b.state.SetLastPoll(now)
+	}
+	since := last.Add(-pollOverlap)
+	if now.Sub(since) > b.cfg.Lookback { // after long downtime, cap the catch-up
+		since = now.Add(-b.cfg.Lookback)
+	}
+	cves, err := b.nvd.Recent(ctx, since, now)
+	if err != nil {
+		return err
+	}
+	sortByPublished(cves)
+	posted := 0
+	for _, c := range cves {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if c.Description == "" || b.state.WasSent(c.ID) {
+			continue
+		}
+		b.broadcast(ctx, c, FormatCVE(c, "🆕 New CVE"), true)
+		if err := b.state.MarkSent(c.ID); err != nil {
+			log.Printf("save state: %v", err)
+		}
+		posted++
+	}
+	if posted > 0 {
+		log.Printf("posted %d new CVEs", posted)
+	}
+	return b.state.SetLastPoll(now)
+}
+
+// ---- daily mode ------------------------------------------------------------
+
 // sendDaily picks a new CVE and broadcasts it to every recipient.
 func (b *Bot) sendDaily(ctx context.Context) error {
-	rs := b.recipients()
-	if len(rs) == 0 {
+	day := time.Now().In(b.cfg.Location).Format("2006-01-02")
+	if len(b.recipients()) == 0 {
 		log.Print("no recipients yet: send /start to the bot or set TELEGRAM_CHAT_ID")
 		return nil
 	}
-	c, ok, err := b.nextCVE(ctx)
+	now := time.Now().UTC()
+	cves, err := b.nvd.Recent(ctx, now.Add(-b.cfg.Lookback), now)
 	if err != nil {
 		return fmt.Errorf("fetch CVEs: %w", err)
 	}
-	day := time.Now().In(b.cfg.Location).Format("2006-01-02")
+	c, ok := pickCVE(cves, b.state.WasSent)
 	if !ok {
 		log.Print("no new CVE to send today")
-		return b.state.MarkSent("", day)
+		return b.state.SetLastDaily(day)
 	}
-	msg := FormatCVE(c, "CVE of the day")
-	sent := 0
-	for _, chat := range rs {
-		if err := b.tg.Send(ctx, chat, msg); err != nil {
-			log.Printf("send to %s: %v", chat, err)
-			continue
-		}
-		sent++
-	}
-	log.Printf("sent %s to %d/%d chats", c.ID, sent, len(rs))
-	if sent == 0 {
+	n := b.broadcast(ctx, c, FormatCVE(c, "CVE of the day"), false)
+	log.Printf("sent %s to %d chats", c.ID, n)
+	if n == 0 {
 		return fmt.Errorf("could not deliver %s to any chat", c.ID)
 	}
-	return b.state.MarkSent(c.ID, day)
+	if err := b.state.MarkSent(c.ID); err != nil {
+		return err
+	}
+	return b.state.SetLastDaily(day)
 }
 
 func (b *Bot) nextRun(now time.Time) time.Time {
@@ -183,11 +306,10 @@ func (b *Bot) nextRun(now time.Time) time.Time {
 	return run
 }
 
-func (b *Bot) scheduleLoop(ctx context.Context) {
+func (b *Bot) dailyLoop(ctx context.Context) {
 	// Catch up if the bot was down at send time today.
 	now := time.Now().In(b.cfg.Location)
-	today := now.Format("2006-01-02")
-	if b.state.LastDailyDay() != today && now.Format("15:04") >= b.cfg.SendAt {
+	if b.state.LastDailyDay() != now.Format("2006-01-02") && now.Format("15:04") >= b.cfg.SendAt {
 		if err := b.sendDaily(ctx); err != nil {
 			log.Printf("daily send: %v", err)
 		}
@@ -206,12 +328,31 @@ func (b *Bot) scheduleLoop(ctx context.Context) {
 	}
 }
 
-const helpText = `I post one fresh CVE every day.
+// ---- commands --------------------------------------------------------------
 
-/start – subscribe this chat to the daily CVE
+var commandMenu = [][2]string{
+	{"start", "Subscribe this chat to CVE alerts"},
+	{"stop", "Unsubscribe this chat"},
+	{"severity", "Only get CVEs at or above: critical, high, medium, low, all"},
+	{"cve", "Show the top CVE of the last 24 hours"},
+	{"status", "Show this chat's settings"},
+	{"help", "How to use this bot"},
+}
+
+func (b *Bot) helpText() string {
+	what := "I post every new CVE as soon as the NVD publishes it."
+	if b.cfg.Mode == "daily" {
+		what = fmt.Sprintf("I post one fresh CVE every day at %s (%s).", b.cfg.SendAt, b.cfg.Location)
+	}
+	return what + `
+
+/start – subscribe this chat
 /stop – unsubscribe
-/cve – show the top CVE published in the last day right now
+/severity high – only CVEs rated high or critical (critical, high, medium, low, all)
+/cve – show the top CVE of the last 24 hours now
+/status – this chat's settings
 /help – this message`
+}
 
 func (b *Bot) pollCommands(ctx context.Context) {
 	for ctx.Err() == nil {
@@ -224,8 +365,11 @@ func (b *Bot) pollCommands(ctx context.Context) {
 			continue
 		}
 		for _, u := range ups {
-			if u.Message != nil {
+			switch {
+			case u.Message != nil:
 				b.handle(ctx, strconv.FormatInt(u.Message.Chat.ID, 10), u.Message.Text)
+			case u.ChannelPost != nil:
+				b.handle(ctx, strconv.FormatInt(u.ChannelPost.Chat.ID, 10), u.ChannelPost.Text)
 			}
 			if err := b.state.SetOffset(u.UpdateID + 1); err != nil {
 				log.Printf("save state: %v", err)
@@ -235,11 +379,11 @@ func (b *Bot) pollCommands(ctx context.Context) {
 }
 
 func (b *Bot) handle(ctx context.Context, chat, text string) {
-	cmd := strings.Fields(text)
-	if len(cmd) == 0 {
+	args := strings.Fields(text)
+	if len(args) == 0 || !strings.HasPrefix(args[0], "/") {
 		return
 	}
-	name := strings.ToLower(strings.SplitN(cmd[0], "@", 2)[0])
+	name := strings.ToLower(strings.SplitN(args[0], "@", 2)[0])
 	reply := func(msg string) {
 		if err := b.tg.Send(ctx, chat, msg); err != nil {
 			log.Printf("reply to %s: %v", chat, err)
@@ -252,35 +396,111 @@ func (b *Bot) handle(ctx context.Context, chat, text string) {
 		case err != nil:
 			reply("Could not save your subscription, please try again.")
 		case added:
-			reply(fmt.Sprintf("Subscribed. You'll get a new CVE every day at %s (%s).\n\n%s",
-				b.cfg.SendAt, b.cfg.Location, helpText))
+			reply("✅ Subscribed. Filter: " + severityLabel(b.state.ChatMinScore(chat, b.cfg.MinScore)) + ".\n\n" + b.helpText())
 		default:
-			reply("This chat is already subscribed.")
+			reply("This chat is already subscribed. /status shows its settings.")
 		}
 	case "/stop", "/unsubscribe":
-		removed, _ := b.state.Unsubscribe(chat)
-		if removed {
+		if removed, _ := b.state.Unsubscribe(chat); removed {
 			reply("Unsubscribed. Send /start to subscribe again.")
 		} else {
 			reply("This chat was not subscribed.")
 		}
+	case "/severity", "/filter":
+		if len(args) < 2 {
+			reply("Current filter: " + severityLabel(b.state.ChatMinScore(chat, b.cfg.MinScore)) +
+				".\nUsage: /severity critical | high | medium | low | all  (or a score such as 8.5)")
+			return
+		}
+		v, err := parseSeverity(args[1])
+		if err != nil {
+			reply("Unknown level. Use critical, high, medium, low, all, or a score from 0 to 10.")
+			return
+		}
+		if err := b.state.SetChatMinScore(chat, v); err != nil {
+			reply("Could not save the filter, please try again.")
+			return
+		}
+		msg := "Filter set: " + severityLabel(v) + "."
+		if !b.state.IsSubscribed(chat) {
+			msg += " Send /start to begin receiving CVEs."
+		}
+		if v > 0 {
+			msg += "\nNote: CVEs that have no CVSS score yet are only sent with /severity all."
+		}
+		reply(msg)
+	case "/status":
+		sub := "not subscribed (send /start)"
+		if b.state.IsSubscribed(chat) || chat == b.cfg.ChatID {
+			sub = "subscribed"
+		}
+		mode := "real-time, checking the NVD every " + b.cfg.PollInterval.String()
+		if b.cfg.Mode == "daily" {
+			mode = "one CVE per day at " + b.cfg.SendAt + " " + b.cfg.Location.String()
+		}
+		reply(fmt.Sprintf("This chat: %s\nFilter: %s\nMode: %s",
+			sub, severityLabel(b.state.ChatMinScore(chat, b.cfg.MinScore)), mode))
 	case "/cve", "/latest":
 		now := time.Now().UTC()
-		cves, err := b.nvd.Recent(ctx, now.Add(-b.cfg.Lookback), now)
+		cves, err := b.nvd.Recent(ctx, now.Add(-24*time.Hour), now)
 		if err != nil {
 			log.Printf("/cve: %v", err)
-			reply("NVD is not responding right now, try again in a minute.")
+			reply("The NVD is not responding right now, try again in a minute.")
 			return
 		}
 		c, ok := pickCVE(cves, func(string) bool { return false })
 		if !ok {
-			reply("No CVEs were published in the last day.")
+			reply("No CVEs were published in the last 24 hours.")
 			return
 		}
-		reply(FormatCVE(c, "Top CVE of the last day"))
+		reply(FormatCVE(c, "Top CVE of the last 24 hours"))
 	case "/help":
-		reply(helpText)
+		reply(b.helpText())
 	}
+}
+
+// ---- helpers ---------------------------------------------------------------
+
+func parseSeverity(s string) (float64, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "all", "any", "none", "0":
+		return 0, nil
+	case "low":
+		return 0.1, nil
+	case "medium", "moderate":
+		return 4, nil
+	case "high":
+		return 7, nil
+	case "critical":
+		return 9, nil
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v < 0 || v > 10 {
+		return 0, fmt.Errorf("invalid severity %q", s)
+	}
+	return v, nil
+}
+
+func severityLabel(v float64) string {
+	switch v {
+	case 0:
+		return "all CVEs"
+	case 0.1:
+		return "low and above"
+	case 4:
+		return "medium and above"
+	case 7:
+		return "high and critical"
+	case 9:
+		return "critical only"
+	}
+	return fmt.Sprintf("CVSS %.1f and above", v)
+}
+
+func matches(c CVE, min float64) bool { return min == 0 || c.Score >= min }
+
+func sortByPublished(cves []CVE) {
+	sort.SliceStable(cves, func(i, j int) bool { return cves[i].Published.Before(cves[j].Published) })
 }
 
 func envOr(key, def string) string {
