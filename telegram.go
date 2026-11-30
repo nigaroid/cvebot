@@ -180,7 +180,7 @@ var severityIcon = map[string]string{
 
 // FormatCVE renders a CVE as a Telegram HTML message (basic, no enrichment).
 func FormatCVE(c CVE, header string) string {
-	return FormatEnrichedCVE(c, header, nil, nil)
+	return FormatEnrichedCVE(c, header, nil, nil, nil)
 }
 
 // epssBar renders a visual probability bar for EPSS scores.
@@ -210,8 +210,8 @@ func epssRiskLabel(percentile float64) string {
 }
 
 // FormatEnrichedCVE renders a CVE as a Telegram HTML message with optional
-// EPSS score and CISA KEV enrichment data.
-func FormatEnrichedCVE(c CVE, header string, epss *EPSSScore, kev *KEVEntry) string {
+// EPSS score, CISA KEV enrichment data, and GitHub PoC exploit links.
+func FormatEnrichedCVE(c CVE, header string, epss *EPSSScore, kev *KEVEntry, pocs []PoCResult) string {
 	var b strings.Builder
 	if header != "" {
 		fmt.Fprintf(&b, "<b>%s</b>", html.EscapeString(header))
@@ -274,6 +274,31 @@ func FormatEnrichedCVE(c CVE, header string, epss *EPSSScore, kev *KEVEntry) str
 		desc = string(r[:1500]) + "…"
 	}
 	fmt.Fprintf(&b, "\n%s\n", html.EscapeString(desc))
+	// PoC exploit links from GitHub.
+	if len(pocs) > 0 {
+		b.WriteString("\n🧪 <b>Public PoC Exploits:</b>\n")
+		for i, poc := range pocs {
+			if i >= 3 {
+				break
+			}
+			stars := ""
+			if poc.Stars > 0 {
+				stars = fmt.Sprintf(" ⭐%d", poc.Stars)
+			}
+			lang := ""
+			if poc.Language != "" {
+				lang = fmt.Sprintf(" [%s]", poc.Language)
+			}
+			fmt.Fprintf(&b, "• <a href=\"%s\">%s</a>%s%s\n",
+				html.EscapeString(poc.URL),
+				html.EscapeString(poc.Name),
+				stars, lang)
+		}
+		if len(pocs) > 3 {
+			fmt.Fprintf(&b, "  <i>+%d more on GitHub</i>\n", len(pocs)-3)
+		}
+	}
+
 	if len(c.References) > 0 {
 		b.WriteString("\n<b>References:</b>\n")
 		for i, ref := range c.References {

@@ -103,6 +103,7 @@ func main() {
 		tg:    &Telegram{Token: cfg.Token, HTTP: &http.Client{Timeout: 70 * time.Second}},
 		epss:  &EPSSClient{HTTP: httpClient},
 		kev:   &KEVCatalog{HTTP: httpClient},
+		poc:   &PoCClient{HTTP: httpClient},
 	}
 
 	if *dryRun {
@@ -156,6 +157,7 @@ type Bot struct {
 	tg    *Telegram
 	epss  *EPSSClient
 	kev   *KEVCatalog
+	poc   *PoCClient
 }
 
 func (b *Bot) dryRun(ctx context.Context) error {
@@ -199,6 +201,7 @@ func (b *Bot) recipients() []string {
 func (b *Bot) enrichCVE(ctx context.Context, c CVE, header string) string {
 	var epssScore *EPSSScore
 	var kevEntry *KEVEntry
+	var pocs []PoCResult
 
 	// Fetch EPSS score (best-effort).
 	if b.epss != nil {
@@ -215,7 +218,14 @@ func (b *Bot) enrichCVE(ctx context.Context, c CVE, header string) string {
 		}
 	}
 
-	return FormatEnrichedCVE(c, header, epssScore, kevEntry)
+	// Search GitHub for public PoC exploits (best-effort).
+	if b.poc != nil {
+		if results, err := b.poc.Search(ctx, c.ID); err == nil {
+			pocs = results
+		}
+	}
+
+	return FormatEnrichedCVE(c, header, epssScore, kevEntry, pocs)
 }
 
 // broadcast sends msg to every recipient whose severity filter matches c.
@@ -376,6 +386,7 @@ var commandMenu = [][2]string{
 	{"severity", "Only get CVEs at or above: critical, high, medium, low, all"},
 	{"cve", "Show the top CVE of the last 24 hours"},
 	{"search", "Look up a CVE by ID: /search CVE-2024-1234"},
+	{"poc", "Find PoC exploits: /poc CVE-2024-1234"},
 	{"watchlist", "Track vendors/products: /watchlist add apache"},
 	{"status", "Show this chat's settings"},
 	{"help", "How to use this bot"},
@@ -394,6 +405,7 @@ func (b *Bot) helpText() string {
 /severity high – only CVEs rated high or critical
 /cve – show the top CVE of the last 24 hours
 /search CVE-2024-1234 – look up any CVE with EPSS + KEV data
+/poc CVE-2024-1234 – find public PoC exploits on GitHub
 /watchlist – manage vendor/product keyword alerts
 /status – this chat's settings
 /help – this message
@@ -401,6 +413,7 @@ func (b *Bot) helpText() string {
 <b>What makes this bot different:</b>
 🎯 <b>EPSS scores</b> — real exploit probability (not just CVSS)
 🚨 <b>CISA KEV flags</b> — marks actively exploited CVEs
+🧪 <b>PoC exploits</b> — links to public GitHub exploit code
 📋 <b>Watchlists</b> — only get CVEs for your stack`
 }
 
@@ -554,6 +567,56 @@ func (b *Bot) handle(ctx context.Context, chat, text string) {
 			return
 		}
 		reply(b.enrichCVE(ctx, *found, "🔍 CVE Lookup"))
+	case "/poc", "/exploit", "/pocs":
+		if len(args) < 2 {
+			reply("Usage: /poc CVE-2024-1234")
+			return
+		}
+		cveID := strings.ToUpper(args[1])
+		if !strings.HasPrefix(cveID, "CVE-") {
+			cveID = "CVE-" + cveID
+		}
+		if b.poc == nil {
+			reply("PoC search is not available right now.")
+			return
+		}
+		pocs, err := b.poc.Search(ctx, cveID)
+		if err != nil {
+			log.Printf("/poc: %v", err)
+			reply("GitHub search failed. Try again in a minute.")
+			return
+		}
+		if len(pocs) == 0 {
+			reply(fmt.Sprintf("No public PoC exploits found for %s on GitHub.", cveID))
+			return
+		}
+		var msg strings.Builder
+		fmt.Fprintf(&msg, "🧪 <b>PoC Exploits for %s</b>\n\n", cveID)
+		for i, poc := range pocs {
+			if i >= 5 {
+				break
+			}
+			stars := ""
+			if poc.Stars > 0 {
+				stars = fmt.Sprintf(" ⭐%d", poc.Stars)
+			}
+			lang := ""
+			if poc.Language != "" {
+				lang = fmt.Sprintf(" [%s]", poc.Language)
+			}
+			desc := poc.Description
+			if r := []rune(desc); len(r) > 120 {
+				desc = string(r[:120]) + "…"
+			}
+			fmt.Fprintf(&msg, "<b>%d.</b> <a href=\"%s\">%s</a>%s%s\n",
+				i+1, poc.URL, poc.Name, stars, lang)
+			if desc != "" {
+				fmt.Fprintf(&msg, "   %s\n", desc)
+			}
+			fmt.Fprintf(&msg, "   📅 %s\n\n", poc.CreatedAt.Format("2006-01-02"))
+		}
+		msg.WriteString("⚠️ <i>Use responsibly — authorized testing only.</i>")
+		reply(msg.String())
 	case "/watchlist", "/watch":
 		if len(args) < 2 {
 			ws := b.state.Watchlist(chat)
