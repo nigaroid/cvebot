@@ -3,7 +3,6 @@ name: CVE Bot
 on:
   workflow_dispatch:
   schedule:
-    # Restart every 5 hours 50 minutes (GitHub kills jobs at 6h)
     - cron: "50 */6 * * *"
 
 jobs:
@@ -45,21 +44,19 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: |
+          set -e
+
           echo "--- getMe ---"
           curl -sf "https://api.telegram.org/bot${BOT_TOKEN}/getMe" | jq .
+
           echo "--- getWebhookInfo ---"
           curl -sf "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo" | jq .
+
           echo "--- deleteWebhook ---"
           curl -sf -X POST "https://api.telegram.org/bot${BOT_TOKEN}/deleteWebhook" | jq .
+
           echo "--- getWebhookInfo (after delete) ---"
           curl -sf "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo" | jq .
 
       - name: Run bot
         run: go run .
-
-      - name: Save state
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: data/
-          key: cvebot-state-${{ github.run_id }}
