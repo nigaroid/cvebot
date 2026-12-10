@@ -128,10 +128,16 @@ func main() {
 	}
 
 	if *once {
+		// Scheduled runs (cron, GitHub Actions) can't long-poll, so answer any
+		// /start, /severity... sent since the last run before posting.
+		b.handlePendingCommands(ctx)
 		if cfg.Mode == "daily" {
 			err = b.sendDaily(ctx)
 		} else {
-			err = b.pollNew(ctx)
+			// With no saved state (first run, or a CI cache miss), look back one
+			// interval instead of only recording a starting point: otherwise a
+			// runner that loses its state every time would never post anything.
+			err = b.pollNew(ctx, cfg.PollInterval)
 		}
 		if err != nil {
 			log.Fatal(err)
@@ -267,7 +273,7 @@ const pollOverlap = 30 * time.Minute
 
 func (b *Bot) realtimeLoop(ctx context.Context) {
 	for {
-		if err := b.pollNew(ctx); err != nil && ctx.Err() == nil {
+		if err := b.pollNew(ctx, 0); err != nil && ctx.Err() == nil {
 			log.Printf("poll: %v", err)
 		}
 		select {
@@ -278,14 +284,19 @@ func (b *Bot) realtimeLoop(ctx context.Context) {
 	}
 }
 
-// pollNew posts every CVE published since the previous poll.
-func (b *Bot) pollNew(ctx context.Context) error {
+// pollNew posts every CVE published since the previous poll. When there is no
+// previous poll, it posts the last `backfill` worth of CVEs (none if 0).
+func (b *Bot) pollNew(ctx context.Context, backfill time.Duration) error {
 	now := time.Now().UTC()
 	last := b.state.LastPollTime()
 	if last.IsZero() {
-		// First start: begin from now instead of flooding chats with the backlog.
-		log.Print("first run: watching for CVEs published from now on")
-		return b.state.SetLastPoll(now)
+		if backfill <= 0 {
+			// First start: begin from now instead of flooding chats with the backlog.
+			log.Print("first run: watching for CVEs published from now on")
+			return b.state.SetLastPoll(now)
+		}
+		log.Printf("no saved state: posting CVEs from the last %s", backfill)
+		last = now.Add(-backfill).Add(pollOverlap) // the overlap is subtracted below
 	}
 	since := last.Add(-pollOverlap)
 	if now.Sub(since) > b.cfg.Lookback { // after long downtime, cap the catch-up
@@ -417,10 +428,36 @@ func (b *Bot) helpText() string {
 📋 <b>Watchlists</b> — only get CVEs for your stack`
 }
 
+// handlePendingCommands answers the commands queued since the last run, without waiting.
+func (b *Bot) handlePendingCommands(ctx context.Context) {
+	ups, err := b.tg.Updates(ctx, b.state.Offset(), 0)
+	if err != nil {
+		log.Printf("getUpdates: %v", err)
+		return
+	}
+	b.handleUpdates(ctx, ups)
+}
+
+func (b *Bot) handleUpdates(ctx context.Context, ups []tgUpdate) {
+	for _, u := range ups {
+		switch {
+		case u.Message != nil:
+			log.Printf("message from chat %d: %q", u.Message.Chat.ID, u.Message.Text)
+			b.handle(ctx, strconv.FormatInt(u.Message.Chat.ID, 10), u.Message.Text)
+		case u.ChannelPost != nil:
+			log.Printf("channel post from chat %d: %q", u.ChannelPost.Chat.ID, u.ChannelPost.Text)
+			b.handle(ctx, strconv.FormatInt(u.ChannelPost.Chat.ID, 10), u.ChannelPost.Text)
+		}
+		if err := b.state.SetOffset(u.UpdateID + 1); err != nil {
+			log.Printf("save state: %v", err)
+		}
+	}
+}
+
 func (b *Bot) pollCommands(ctx context.Context) {
 	log.Print("listening for commands")
 	for ctx.Err() == nil {
-		ups, err := b.tg.Updates(ctx, b.state.Offset())
+		ups, err := b.tg.Updates(ctx, b.state.Offset(), 50)
 		if err != nil {
 			if ctx.Err() == nil {
 				log.Printf("getUpdates: %v", err)
@@ -428,19 +465,7 @@ func (b *Bot) pollCommands(ctx context.Context) {
 			}
 			continue
 		}
-		for _, u := range ups {
-			switch {
-			case u.Message != nil:
-				log.Printf("message from chat %d: %q", u.Message.Chat.ID, u.Message.Text)
-				b.handle(ctx, strconv.FormatInt(u.Message.Chat.ID, 10), u.Message.Text)
-			case u.ChannelPost != nil:
-				log.Printf("channel post from chat %d: %q", u.ChannelPost.Chat.ID, u.ChannelPost.Text)
-				b.handle(ctx, strconv.FormatInt(u.ChannelPost.Chat.ID, 10), u.ChannelPost.Text)
-			}
-			if err := b.state.SetOffset(u.UpdateID + 1); err != nil {
-				log.Printf("save state: %v", err)
-			}
-		}
+		b.handleUpdates(ctx, ups)
 	}
 }
 

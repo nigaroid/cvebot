@@ -137,11 +137,11 @@ func (t *Telegram) Send(ctx context.Context, chatID string, text string) error {
 	}, nil)
 }
 
-func (t *Telegram) Updates(ctx context.Context, offset int64) ([]tgUpdate, error) {
+func (t *Telegram) Updates(ctx context.Context, offset int64, timeoutSec int) ([]tgUpdate, error) {
 	var ups []tgUpdate
 	err := t.call(ctx, "getUpdates", map[string]any{
 		"offset":          offset,
-		"timeout":         50,
+		"timeout":         timeoutSec,
 		"allowed_updates": []string{"message", "channel_post"},
 	}, &ups)
 	return ups, err

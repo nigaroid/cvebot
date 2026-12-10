@@ -85,13 +85,13 @@ func TestRealtimePoll(t *testing.T) {
 	ctx := context.Background()
 
 	// First poll only records the starting point.
-	if err := b.pollNew(ctx); err != nil {
+	if err := b.pollNew(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(ft.sent) != 0 {
 		t.Fatalf("first poll should not send, got %v", ft.sent)
 	}
-	if err := b.pollNew(ctx); err != nil {
+	if err := b.pollNew(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -127,7 +127,7 @@ func TestRealtimePoll(t *testing.T) {
 
 	// A further poll must not resend anything.
 	before := len(ft.sent["1"])
-	if err := b.pollNew(ctx); err != nil {
+	if err := b.pollNew(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(ft.sent["1"]) != before {
@@ -152,5 +152,26 @@ func TestTrimVector(t *testing.T) {
 	in := "CVSS:4.0/AV:N/AC:L/E:X/CR:X/U:X"
 	if got := trimVector(in); got != "CVSS:4.0/AV:N/AC:L" {
 		t.Errorf("trimVector = %s", got)
+	}
+}
+
+// A CI runner that lost its state (cache miss) must still post, not just
+// record a starting point and exit.
+func TestOnceWithoutStatePosts(t *testing.T) {
+	nvdSrv := fakeNVD(t, sampleNVD)
+	ft := &fakeTelegram{}
+	tgSrv := ft.server(t)
+	state, _ := LoadState(filepath.Join(t.TempDir(), "state.json"))
+	b := &Bot{
+		cfg:   Config{Mode: "realtime", Lookback: 24 * time.Hour, ChatID: "42", PollInterval: 15 * time.Minute},
+		state: state,
+		nvd:   &NVDClient{HTTP: http.DefaultClient, Endpoint: nvdSrv.URL},
+		tg:    &Telegram{Token: "test", HTTP: http.DefaultClient, API: tgSrv.URL},
+	}
+	if err := b.pollNew(context.Background(), 15*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(ft.sent["42"]); n != 3 {
+		t.Fatalf("stateless run sent %d messages, want 3", n)
 	}
 }

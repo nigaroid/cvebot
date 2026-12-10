@@ -90,6 +90,19 @@ The first run starts watching from that moment, so you won't get a flood of old 
 - `-dry-run` prints what would be sent right now. It doesn't need a token.
 - `-once` runs one cycle and exits: one poll in realtime mode, or today's CVE in daily mode. Use it with cron or a scheduled CI job. This mode doesn't handle `/start`, so set `TELEGRAM_CHAT_ID`.
 
+## Running on GitHub Actions (no server needed)
+
+[`.github/workflows/bot.yml`](.github/workflows/bot.yml) runs `go run . -once` every 30 minutes. Each run takes about a minute, so it fits in the free Actions minutes of a private repo. Don't run the bot non-stop on Actions: that uses about 43,000 minutes a month, and GitHub stops starting jobs once the included minutes run out. It saves `data/state.json` (subscribers, filters and sent IDs) to the Actions cache between runs, so nothing gets posted twice.
+
+1. In the repo, open **Settings → Secrets and variables → Actions**. Add the secret `BOT_TOKEN` (it already exists if the old workflow worked). Optionally add the variables `TELEGRAM_CHAT_ID` and `MIN_SEVERITY`.
+2. Open the **Actions** tab and enable workflows if GitHub asks. Then open **CVE Bot → Run workflow** to test it.
+
+Some limits of GitHub Actions to know about:
+- Scheduled runs can start late, sometimes by 10 minutes or more when GitHub is busy.
+- Commands like `/start` get their reply on the next run, not instantly.
+- In public repos, GitHub turns off scheduled workflows after 60 days with no commits. To turn it back on, open the Actions tab and click **Enable workflow**.
+- If a run fails, open it and look at the red step. *"Unauthorized"* means the token secret is missing or wrong. *"409 Conflict"* means the same bot is also running somewhere else, or has a webhook set.
+
 ## Running it all the time
 
 The bot has to keep running to post CVEs as they're published. Use any always-on machine or VPS, or Docker:

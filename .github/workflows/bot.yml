@@ -1,62 +1,67 @@
+# Runs the bot on a schedule instead of keeping it running all the time.
+# Each run answers commands queued since the last run (/start, /severity,
+# /watch, ...), posts the CVEs published since then, and exits.
+#
+# Why not run it all day: each job is billed for every minute it runs, and
+# a bot that never stops uses ~43,000 minutes a month. Private repos include
+# 2,000 (Free) or 3,000 (Pro) minutes, so Actions stops starting jobs within
+# a couple of days. This version uses about 1 minute every 30 minutes.
+#
+# Setup: Settings -> Secrets and variables -> Actions
+#   Secret   BOT_TOKEN         (required, from @BotFather)
+#   Secret   NVD_API_KEY       (optional)
+#   Variable TELEGRAM_CHAT_ID  (optional, e.g. @mychannel)
+#   Variable MIN_SEVERITY      (optional, e.g. high)
 name: CVE Bot
 
 on:
-  workflow_dispatch:
   schedule:
-    - cron: "50 */6 * * *"
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write # lets the job save its state to the Actions cache
+
+# Never run two at once: they would post the same CVEs twice.
+concurrency:
+  group: cvebot
+  cancel-in-progress: false
 
 jobs:
-  run-bot:
+  post:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
-
+    timeout-minutes: 10
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version-file: go.mod
 
-      - name: Restore state
+      # data/state.json holds subscribers, filters, watchlists and the IDs
+      # already sent. Restore the newest copy; save a new one after every run.
+      - name: Restore bot state
         uses: actions/cache/restore@v4
         with:
-          path: data/
+          path: data
           key: cvebot-state-${{ github.run_id }}
-          restore-keys: |
-            cvebot-state-
+          restore-keys: cvebot-state-
 
-      - name: Create data directory
-        run: mkdir -p data
-
-      - name: Create .env
+      - name: Post new CVEs
+        run: go run . -once
         env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          BOT_MODE: ${{ vars.MODE || 'realtime' }}
-          BOT_POLL_INTERVAL: ${{ vars.POLL_INTERVAL || '5m' }}
-          BOT_SEND_AT: ${{ vars.SEND_AT || '09:00' }}
-        run: |
-          printf 'TELEGRAM_BOT_TOKEN=%s\nMODE=%s\nPOLL_INTERVAL=%s\nSEND_AT=%s\n' \
-            "$BOT_TOKEN" "$BOT_MODE" "$BOT_POLL_INTERVAL" "$BOT_SEND_AT" > .env
+          TELEGRAM_BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+          TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
+          MIN_SEVERITY: ${{ vars.MIN_SEVERITY || 'all' }}
+          MODE: realtime
+          # Matches the cron above: a run with no saved state looks back this far.
+          POLL_INTERVAL: 30m
 
-      - name: Check token and clear webhook
-        env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-        run: |
-          set -e
-
-          echo "--- getMe ---"
-          curl -sf "https://api.telegram.org/bot${BOT_TOKEN}/getMe" | jq .
-
-          echo "--- getWebhookInfo ---"
-          curl -sf "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo" | jq .
-
-          echo "--- deleteWebhook ---"
-          curl -sf -X POST "https://api.telegram.org/bot${BOT_TOKEN}/deleteWebhook" | jq .
-
-          echo "--- getWebhookInfo (after delete) ---"
-          curl -sf "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo" | jq .
-
-      - name: Run bot
-        run: go run .
+      - name: Save bot state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: cvebot-state-${{ github.run_id }}-${{ github.run_attempt }}
