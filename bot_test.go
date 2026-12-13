@@ -175,3 +175,26 @@ func TestOnceWithoutStatePosts(t *testing.T) {
 		t.Fatalf("stateless run sent %d messages, want 3", n)
 	}
 }
+
+func TestSingleInstanceLock(t *testing.T) {
+	first, err := acquireInstanceLock("47399")
+	if err != nil || first == nil {
+		t.Fatalf("first lock: %v", err)
+	}
+	if _, err := acquireInstanceLock("47399"); err == nil {
+		t.Fatal("second copy got the lock")
+	}
+	first.Close()
+	again, err := acquireInstanceLock("47399")
+	if err != nil {
+		t.Fatalf("lock not released after close: %v", err)
+	}
+	again.Close()
+}
+
+func TestSafelyRecoversPanic(t *testing.T) {
+	err := safely("test", func() error { var m map[string]int; m["x"] = 1; return nil })
+	if err == nil || !strings.Contains(err.Error(), "panic") {
+		t.Fatalf("want recovered panic, got %v", err)
+	}
+}

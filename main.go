@@ -80,12 +80,23 @@ func main() {
 	dryRun := flag.Bool("dry-run", false, "print what would be sent instead of posting it")
 	flag.Parse()
 
+	useExecutableDir()
 	cfg, err := loadConfig()
 	if err != nil {
 		log.Fatal(err)
 	}
 	if cfg.Token == "" && !*dryRun {
 		log.Fatal("TELEGRAM_BOT_TOKEN is not set (see .env.example)")
+	}
+	if !*dryRun {
+		setupLogging(envOr("LOG_FILE", "data/cvebot.log"))
+		lock, err := acquireInstanceLock(envOr("LOCK_PORT", "47321"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		if lock != nil {
+			defer lock.Close()
+		}
 	}
 	state, err := LoadState(cfg.StateFile)
 	if err != nil {
@@ -113,9 +124,9 @@ func main() {
 		return
 	}
 
-	name, err := b.tg.Me(ctx)
+	name, err := waitForTelegram(ctx, b.tg)
 	if err != nil {
-		log.Fatalf("checking bot token: %v", err)
+		log.Fatal(err)
 	}
 	if err := b.tg.DeleteWebhook(ctx); err != nil {
 		log.Printf("removing webhook: %v", err)
@@ -273,7 +284,8 @@ const pollOverlap = 30 * time.Minute
 
 func (b *Bot) realtimeLoop(ctx context.Context) {
 	for {
-		if err := b.pollNew(ctx, 0); err != nil && ctx.Err() == nil {
+		err := safely("poll", func() error { return b.pollNew(ctx, 0) })
+		if err != nil && ctx.Err() == nil {
 			log.Printf("poll: %v", err)
 		}
 		select {
@@ -371,7 +383,7 @@ func (b *Bot) dailyLoop(ctx context.Context) {
 	// Catch up if the bot was down at send time today.
 	now := time.Now().In(b.cfg.Location)
 	if b.state.LastDailyDay() != now.Format("2006-01-02") && now.Format("15:04") >= b.cfg.SendAt {
-		if err := b.sendDaily(ctx); err != nil {
+		if err := safely("daily send", func() error { return b.sendDaily(ctx) }); err != nil {
 			log.Printf("daily send: %v", err)
 		}
 	}
@@ -383,7 +395,7 @@ func (b *Bot) dailyLoop(ctx context.Context) {
 			return
 		case <-time.After(time.Until(next)):
 		}
-		if err := b.sendDaily(ctx); err != nil {
+		if err := safely("daily send", func() error { return b.sendDaily(ctx) }); err != nil {
 			log.Printf("daily send: %v", err)
 		}
 	}
@@ -438,15 +450,23 @@ func (b *Bot) handlePendingCommands(ctx context.Context) {
 	b.handleUpdates(ctx, ups)
 }
 
+// handleSafely answers one command; a panic is logged and the message is
+// skipped, so it cannot be redelivered and crash the bot again.
+func (b *Bot) handleSafely(ctx context.Context, chat, text string) {
+	if err := safely("command "+strconv.Quote(text), func() error { b.handle(ctx, chat, text); return nil }); err != nil {
+		log.Print(err)
+	}
+}
+
 func (b *Bot) handleUpdates(ctx context.Context, ups []tgUpdate) {
 	for _, u := range ups {
 		switch {
 		case u.Message != nil:
 			log.Printf("message from chat %d: %q", u.Message.Chat.ID, u.Message.Text)
-			b.handle(ctx, strconv.FormatInt(u.Message.Chat.ID, 10), u.Message.Text)
+			b.handleSafely(ctx, strconv.FormatInt(u.Message.Chat.ID, 10), u.Message.Text)
 		case u.ChannelPost != nil:
 			log.Printf("channel post from chat %d: %q", u.ChannelPost.Chat.ID, u.ChannelPost.Text)
-			b.handle(ctx, strconv.FormatInt(u.ChannelPost.Chat.ID, 10), u.ChannelPost.Text)
+			b.handleSafely(ctx, strconv.FormatInt(u.ChannelPost.Chat.ID, 10), u.ChannelPost.Text)
 		}
 		if err := b.state.SetOffset(u.UpdateID + 1); err != nil {
 			log.Printf("save state: %v", err)
@@ -459,7 +479,13 @@ func (b *Bot) pollCommands(ctx context.Context) {
 	for ctx.Err() == nil {
 		ups, err := b.tg.Updates(ctx, b.state.Offset(), 50)
 		if err != nil {
-			if ctx.Err() == nil {
+			switch {
+			case ctx.Err() != nil:
+			case isConflict(err):
+				log.Print("Telegram says another program is reading this bot's messages " +
+					"(a second copy, the old GitHub workflow, or a webhook). Stop it; retrying in 1 minute.")
+				backoff(ctx, time.Minute)
+			default:
 				log.Printf("getUpdates: %v", err)
 				backoff(ctx, 5*time.Second)
 			}

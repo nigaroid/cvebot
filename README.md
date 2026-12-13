@@ -75,6 +75,8 @@ The first run starts watching from that moment, so you won't get a flood of old 
 | `SEND_AT`            | `09:00`           | daily: send time (HH:MM)                                    |
 | `TIMEZONE`           | `UTC`             | daily: IANA name, e.g. `Europe/Berlin`                      |
 | `LOOKBACK`           | `24h`             | daily: what counts as new. realtime: the most it catches up after downtime |
+| `LOG_FILE`           | `data/cvebot.log` | Log file (`off` to disable)                                 |
+| `LOCK_PORT`          | `47321`           | Localhost port used to allow only one copy (`off` to disable) |
 | `STATE_FILE`         | `data/state.json` | Subscribers, filters and the CVE IDs already sent           |
 
 ## How real-time mode works
@@ -90,18 +92,22 @@ The first run starts watching from that moment, so you won't get a flood of old 
 - `-dry-run` prints what would be sent right now. It doesn't need a token.
 - `-once` runs one cycle and exits: one poll in realtime mode, or today's CVE in daily mode. Use it with cron or a scheduled CI job. This mode doesn't handle `/start`, so set `TELEGRAM_CHAT_ID`.
 
-## Running on GitHub Actions (no server needed)
+## Running it under a scheduler or service manager
 
-[`.github/workflows/bot.yml`](.github/workflows/bot.yml) runs `go run . -once` every 30 minutes. Each run takes about a minute, so it fits in the free Actions minutes of a private repo. Don't run the bot non-stop on Actions: that uses about 43,000 minutes a month, and GitHub stops starting jobs once the included minutes run out. It saves `data/state.json` (subscribers, filters and sent IDs) to the Actions cache between runs, so nothing gets posted twice.
+The bot is meant to run all the time. Start the binary at boot or logon with Task Scheduler, systemd, Docker `--restart`, or something similar:
 
-1. In the repo, open **Settings → Secrets and variables → Actions**. Add the secret `BOT_TOKEN` (it already exists if the old workflow worked). Optionally add the variables `TELEGRAM_CHAT_ID` and `MIN_SEVERITY`.
-2. Open the **Actions** tab and enable workflows if GitHub asks. Then open **CVE Bot → Run workflow** to test it.
+```sh
+go build -o cvebot.exe .   # or: go build -o cvebot .
+```
 
-Some limits of GitHub Actions to know about:
-- Scheduled runs can start late, sometimes by 10 minutes or more when GitHub is busy.
-- Commands like `/start` get their reply on the next run, not instantly.
-- In public repos, GitHub turns off scheduled workflows after 60 days with no commits. To turn it back on, open the Actions tab and click **Enable workflow**.
-- If a run fails, open it and look at the red step. *"Unauthorized"* means the token secret is missing or wrong. *"409 Conflict"* means the same bot is also running somewhere else, or has a webhook set.
+It is built to run unattended:
+- **Working folder:** if it's started in a folder with no `.env`, it switches to the folder that holds the binary. Task Scheduler, for example, starts programs in `C:\Windows\System32`.
+- **Log file:** it logs to the console and to `data/cvebot.log`. The file is rotated to `.1` at 10 MB. Set `LOG_FILE=off` to disable it.
+- **One copy only:** only one copy runs per machine. A second copy exits with a message instead of causing Telegram `409 Conflict` errors and duplicate posts.
+- **Startup:** at boot it keeps retrying until the network is up. It stops at once only if the token is wrong.
+- **Errors:** an error or panic while handling one CVE or command is logged and skipped, and the bot keeps running.
+
+Don't run it on GitHub Actions: Actions bills every minute a job runs, and a bot that never stops uses the included minutes of a private repo within a couple of days.
 
 ## Running it all the time
 
